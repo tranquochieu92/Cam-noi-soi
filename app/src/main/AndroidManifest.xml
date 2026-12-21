@@ -7,7 +7,7 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
 
     <application
-        android:label="Do Camera"
+        android:label="Camera Soi v0"
         android:usesCleartextTraffic="true"
         android:theme="@android:style/Theme.DeviceDefault">
         <activity
