@@ -1,84 +1,105 @@
-package com.probe.cam;
+package com.probe.cam2;
 
 import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.net.ConnectivityManager;
-import android.net.LinkAddress;
-import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
-import android.net.RouteInfo;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.Inet4Address;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.LinkedHashSet;
-import java.util.List;
-import java.util.Set;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
 
 public class MainActivity extends Activity {
+    static final String HOST = "192.168.10.123";
+    static final int PORT = 8060;
+
     private TextView out;
     private ScrollView sv;
+    private ImageView iv;
     private ConnectivityManager cm;
     private ConnectivityManager.NetworkCallback cb;
     private final StringBuilder report = new StringBuilder();
     private final Handler ui = new Handler(Looper.getMainLooper());
-    private volatile Network wifi;
     private volatile boolean running = false;
+    private volatile Network net;
+    private volatile Socket cur;
+    private int workingStrategy = -1;
+
+    private final String[] pnames = {"không gửi gì", "gửi xuống dòng", "GET / HTTP/1.1", "GET /?action=stream"};
+    private final byte[][] payloads = {
+            null,
+            "\r\n".getBytes(),
+            ("GET / HTTP/1.1\r\nHost: " + HOST + "\r\nConnection: keep-alive\r\n\r\n").getBytes(),
+            ("GET /?action=stream HTTP/1.1\r\nHost: " + HOST + "\r\n\r\n").getBytes()
+    };
 
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(24, 64, 24, 24);
+        root.setPadding(16, 48, 16, 16);
 
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
         Button start = new Button(this);
-        start.setText("BẮT ĐẦU DÒ CAMERA");
+        start.setText("KẾT NỐI");
+        Button stop = new Button(this);
+        stop.setText("DỪNG");
         Button copy = new Button(this);
-        copy.setText("SAO CHÉP KẾT QUẢ");
+        copy.setText("COPY LOG");
+        row.addView(start, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(stop, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(copy, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        iv = new ImageView(this);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        iv.setBackgroundColor(0xFF111111);
 
         out = new TextView(this);
-        out.setTextSize(12);
+        out.setTextSize(11);
         out.setTextIsSelectable(true);
         sv = new ScrollView(this);
         sv.addView(out);
 
-        root.addView(start);
-        root.addView(copy);
-        root.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        root.addView(row);
+        root.addView(iv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 3f));
+        root.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 2f));
         setContentView(root);
 
-        log("1) Bật camera\n2) Kết nối WiFi của camera (ML-...)\n3) Bấm BẮT ĐẦU DÒ CAMERA (mất khoảng 1-3 phút)\n4) Bấm SAO CHÉP KẾT QUẢ rồi dán gửi Claude\n");
+        log("Bật camera, kết nối WiFi ML-..., (bật Bluetooth nếu cần) rồi bấm KẾT NỐI.");
 
         start.setOnClickListener(v -> begin());
+        stop.setOnClickListener(v -> stopAll());
         copy.setOnClickListener(v -> {
             ClipboardManager c = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-            c.setPrimaryClip(ClipData.newPlainText("ketqua", report.toString()));
-            Toast.makeText(this, "Đã sao chép", Toast.LENGTH_SHORT).show();
+            c.setPrimaryClip(ClipData.newPlainText("log", report.toString()));
+            Toast.makeText(this, "Đã sao chép log", Toast.LENGTH_SHORT).show();
         });
     }
 
@@ -90,12 +111,26 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void pause(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ignored) {
+        }
+    }
+
+    private void stopAll() {
+        running = false;
+        try {
+            if (cur != null) cur.close();
+        } catch (Exception ignored) {
+        }
+    }
+
     private void begin() {
         if (running) return;
         running = true;
-        wifi = null;
-        report.setLength(0);
-        log("Đang tìm mạng WiFi của camera...");
+        net = null;
+        log("\nĐang tìm mạng WiFi của camera...");
         NetworkRequest req = new NetworkRequest.Builder()
                 .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
                 .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -103,19 +138,9 @@ public class MainActivity extends Activity {
         cb = new ConnectivityManager.NetworkCallback() {
             @Override
             public void onAvailable(Network n) {
-                if (wifi != null) return;
-                wifi = n;
-                new Thread(() -> {
-                    try {
-                        Thread.sleep(700);
-                        run(n);
-                    } catch (Exception e) {
-                        log("Lỗi: " + e);
-                    } finally {
-                        running = false;
-                        try { cm.unregisterNetworkCallback(cb); } catch (Exception ignored) {}
-                    }
-                }).start();
+                if (net != null) return;
+                net = n;
+                new Thread(() -> mainLoop(n)).start();
             }
 
             @Override
@@ -127,119 +152,184 @@ public class MainActivity extends Activity {
         cm.requestNetwork(req, cb, 15000);
     }
 
-    private void run(Network n) throws Exception {
-        LinkProperties lp = cm.getLinkProperties(n);
-        Set<String> hosts = new LinkedHashSet<>();
-        String prefix = null;
-        if (lp != null) {
-            for (LinkAddress la : lp.getLinkAddresses()) {
-                if (la.getAddress() instanceof Inet4Address) {
-                    String ip = la.getAddress().getHostAddress();
-                    log("IP điện thoại: " + ip);
-                    prefix = ip.substring(0, ip.lastIndexOf('.'));
+    private void mainLoop(Network n) {
+        try {
+            while (running) {
+                boolean viewed = connectOnce(n);
+                if (!running) break;
+                if (!viewed && workingStrategy < 0) {
+                    udpProbe(n);
+                    log("\nChưa thấy hình. Bấm COPY LOG rồi gửi cho Claude.");
+                    break;
                 }
+                log("Mất kết nối, thử lại sau 1 giây...");
+                pause(1000);
             }
-            for (RouteInfo r : lp.getRoutes()) {
-                if (r.hasGateway() && r.getGateway() instanceof Inet4Address) {
-                    String g = r.getGateway().getHostAddress();
-                    log("Gateway: " + g);
-                    hosts.add(g);
-                }
-            }
-        }
-        if (prefix == null) prefix = "192.168.10";
-        hosts.add(prefix + ".1");
-        hosts.add(prefix + ".123");
-        for (String h : hosts) scanHost(n, h);
-        log("\n=== XONG. Bấm SAO CHÉP KẾT QUẢ rồi gửi cho Claude ===");
-    }
-
-    private void scanHost(Network n, String host) throws Exception {
-        log("\n===== " + host + " =====");
-        log("Đang quét cổng TCP (có thể mất ~30 giây)...");
-        final List<Integer> open = Collections.synchronizedList(new ArrayList<Integer>());
-        ExecutorService ex = Executors.newFixedThreadPool(150);
-        List<Integer> ports = new ArrayList<>();
-        for (int p = 1; p <= 10000; p++) ports.add(p);
-        int[] extra = {12345, 20000, 20001, 25000, 30000, 34567, 40000, 50000, 55555, 60000};
-        for (int p : extra) ports.add(p);
-        for (final int port : ports) {
-            ex.submit(() -> {
-                try (Socket s = n.getSocketFactory().createSocket()) {
-                    s.connect(new InetSocketAddress(host, port), 500);
-                    open.add(port);
-                } catch (Exception ignored) {
-                }
-            });
-        }
-        ex.shutdown();
-        ex.awaitTermination(120, TimeUnit.SECONDS);
-        List<Integer> sorted = new ArrayList<>(open);
-        Collections.sort(sorted);
-        log("Cổng TCP mở: " + sorted);
-        if (sorted.isEmpty()) {
-            log("(Không có cổng TCP nào mở - camera có thể dùng UDP hoặc địa chỉ khác)");
-            return;
-        }
-        for (int p : sorted) banner(n, host, p);
-    }
-
-    private void banner(Network n, String host, int port) {
-        try (Socket s = n.getSocketFactory().createSocket()) {
-            s.connect(new InetSocketAddress(host, port), 1500);
-            s.setSoTimeout(1500);
-            OutputStream o = s.getOutputStream();
-            InputStream in = s.getInputStream();
-            String req;
-            if (port == 554 || port == 8554) {
-                req = "OPTIONS rtsp://" + host + ":" + port + "/ RTSP/1.0\r\nCSeq: 1\r\n\r\n";
-            } else {
-                req = "GET / HTTP/1.0\r\nHost: " + host + "\r\n\r\n";
-            }
-            o.write(req.getBytes());
-            o.flush();
-            byte[] buf = new byte[400];
-            int k = 0;
+        } catch (Exception e) {
+            log("Lỗi: " + e);
+        } finally {
+            running = false;
+            net = null;
             try {
-                k = in.read(buf);
-            } catch (SocketTimeoutException ignored) {
+                cm.unregisterNetworkCallback(cb);
+            } catch (Exception ignored) {
             }
-            log("\n[cổng " + port + "] " + (k > 0 ? show(buf, k) : "(không trả lời)"));
-            if (k > 4 && new String(buf, 0, 4).equals("HTTP")) {
-                String[] paths = {"/", "/?action=stream", "/video", "/mjpeg", "/stream", "/live", "/videostream.cgi", "/snapshot.jpg"};
-                for (String pth : paths) {
-                    log("   GET " + pth + " -> " + httpHead(n, host, port, pth));
-                }
-            }
-        } catch (Exception e) {
-            log("\n[cổng " + port + "] lỗi " + e.getClass().getSimpleName());
         }
     }
 
-    private String httpHead(Network n, String host, int port, String path) {
-        try (Socket s = n.getSocketFactory().createSocket()) {
-            s.connect(new InetSocketAddress(host, port), 1500);
-            s.setSoTimeout(1500);
-            s.getOutputStream().write(("GET " + path + " HTTP/1.0\r\nHost: " + host + "\r\n\r\n").getBytes());
-            byte[] buf = new byte[600];
-            int k = s.getInputStream().read(buf);
-            if (k <= 0) return "(trống)";
-            String t = new String(buf, 0, k, "ISO-8859-1");
-            String[] lines = t.split("\r?\n");
-            String ct = "";
-            for (String line : lines) {
-                if (line.toLowerCase().startsWith("content-type")) ct = line;
+    private boolean connectOnce(Network n) {
+        int from = workingStrategy >= 0 ? workingStrategy : 0;
+        int to = workingStrategy >= 0 ? workingStrategy + 1 : payloads.length;
+        for (int i = from; i < to && running; i++) {
+            Socket s = null;
+            try {
+                s = n.getSocketFactory().createSocket();
+                cur = s;
+                s.connect(new InetSocketAddress(HOST, PORT), 5000);
+                s.setSoTimeout(5000);
+                log("Cách " + (i + 1) + " (" + pnames[i] + "): đã kết nối cổng " + PORT);
+                if (payloads[i] != null) {
+                    s.getOutputStream().write(payloads[i]);
+                    s.getOutputStream().flush();
+                }
+                InputStream in = s.getInputStream();
+                byte[] first = new byte[4096];
+                int k = in.read(first);
+                if (k <= 0) {
+                    log("  -> kết nối bị đóng");
+                    continue;
+                }
+                s.setSoTimeout(1000);
+                try {
+                    while (k < first.length) {
+                        int r = in.read(first, k, first.length - k);
+                        if (r < 0) break;
+                        k += r;
+                    }
+                } catch (SocketTimeoutException ignored) {
+                }
+                s.setSoTimeout(5000);
+                log("  -> nhận " + k + " byte: " + show(first, k));
+                if (find(first, k, 0xFF, 0xD8, 0) >= 0) {
+                    workingStrategy = i;
+                    log("  -> có dữ liệu JPEG, đang hiển thị...");
+                    streamFrames(s, in, first, k);
+                    return true;
+                }
+                long end = System.currentTimeMillis() + 3000;
+                int total = k;
+                s.setSoTimeout(1000);
+                byte[] tmp = new byte[8192];
+                try {
+                    while (System.currentTimeMillis() < end) {
+                        int r = in.read(tmp);
+                        if (r < 0) break;
+                        total += r;
+                    }
+                } catch (SocketTimeoutException ignored) {
+                }
+                log("  -> tổng ~" + total + " byte trong 3 giây (không phải JPEG)");
+            } catch (SocketTimeoutException e) {
+                log("  -> hết thời gian chờ (không có dữ liệu)");
+            } catch (Exception e) {
+                if (running) log("  -> lỗi " + e.getClass().getSimpleName() + ": " + e.getMessage());
+            } finally {
+                if (s != null) {
+                    try {
+                        s.close();
+                    } catch (Exception ignored) {
+                    }
+                }
             }
-            return lines[0] + " | " + ct;
-        } catch (Exception e) {
-            return "lỗi " + e.getClass().getSimpleName();
+            pause(800);
         }
+        return false;
+    }
+
+    private void streamFrames(Socket s, InputStream in, byte[] first, int k) throws Exception {
+        byte[] acc = new byte[3000000];
+        System.arraycopy(first, 0, acc, 0, k);
+        int len = k;
+        long t0 = System.currentTimeMillis();
+        int frames = 0;
+        s.setSoTimeout(5000);
+        while (running) {
+            while (true) {
+                int a = find(acc, len, 0xFF, 0xD8, 0);
+                if (a < 0) {
+                    if (len > 0 && (acc[len - 1] & 0xff) == 0xFF) {
+                        acc[0] = acc[len - 1];
+                        len = 1;
+                    } else {
+                        len = 0;
+                    }
+                    break;
+                }
+                int e = find(acc, len, 0xFF, 0xD9, a + 2);
+                if (e < 0) {
+                    if (a > 0) {
+                        System.arraycopy(acc, a, acc, 0, len - a);
+                        len -= a;
+                    }
+                    break;
+                }
+                final Bitmap bm = BitmapFactory.decodeByteArray(acc, a, e + 2 - a);
+                int rest = len - (e + 2);
+                System.arraycopy(acc, e + 2, acc, 0, rest);
+                len = rest;
+                if (bm != null) {
+                    frames++;
+                    ui.post(() -> iv.setImageBitmap(bm));
+                    if (frames == 1) log("  -> ĐÃ NHẬN KHUNG HÌNH ĐẦU TIÊN (" + bm.getWidth() + "x" + bm.getHeight() + ")");
+                    if (frames % 150 == 0) {
+                        long dt = System.currentTimeMillis() - t0;
+                        log("  ~" + (frames * 1000L / Math.max(1, dt)) + " khung/giây");
+                    }
+                }
+            }
+            if (len > acc.length - 70000) len = 0;
+            int r = in.read(acc, len, Math.min(32768, acc.length - len));
+            if (r < 0) return;
+            len += r;
+        }
+    }
+
+    private void udpProbe(Network n) {
+        log("\nThử UDP (nếu camera dùng UDP)...");
+        int[] ports = {8060, 8061, 8030, 8080, 7060, 20000, 20001, 10000, 6666, 3333};
+        byte[][] pls = {new byte[]{0}, "\r\n".getBytes(), "hello".getBytes()};
+        for (int p : ports) {
+            try (DatagramSocket ds = new DatagramSocket()) {
+                n.bindSocket(ds);
+                ds.setSoTimeout(400);
+                for (byte[] pl : pls) {
+                    ds.send(new DatagramPacket(pl, pl.length, InetAddress.getByName(HOST), p));
+                }
+                byte[] b = new byte[2048];
+                DatagramPacket dp = new DatagramPacket(b, b.length);
+                try {
+                    ds.receive(dp);
+                    log("  UDP " + p + " trả lời " + dp.getLength() + " byte: " + show(b, dp.getLength()));
+                } catch (SocketTimeoutException ignored) {
+                }
+            } catch (Exception e) {
+                log("  UDP " + p + " lỗi " + e.getClass().getSimpleName());
+            }
+        }
+        log("Xong UDP.");
+    }
+
+    private int find(byte[] b, int len, int x, int y, int from) {
+        for (int i = from; i < len - 1; i++) {
+            if ((b[i] & 0xff) == x && (b[i + 1] & 0xff) == y) return i;
+        }
+        return -1;
     }
 
     private String show(byte[] b, int n) {
         StringBuilder t = new StringBuilder();
         int printable = 0;
-        int m = Math.min(n, 200);
+        int m = Math.min(n, 160);
         for (int i = 0; i < m; i++) {
             int c = b[i] & 0xff;
             if (c >= 32 && c < 127) {
@@ -254,7 +344,7 @@ public class MainActivity extends Activity {
         }
         if (printable < m / 2) {
             StringBuilder h = new StringBuilder("\n  HEX:");
-            for (int i = 0; i < Math.min(n, 32); i++) h.append(String.format(" %02x", b[i] & 0xff));
+            for (int i = 0; i < Math.min(n, 48); i++) h.append(String.format(" %02x", b[i] & 0xff));
             t.append(h);
         }
         return t.toString();
